@@ -1,0 +1,1916 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>볼 배틀로열 - Ball Royale</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #07090f; overflow: hidden;
+  }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, "Malgun Gothic", "맑은 고딕", sans-serif;
+  }
+  canvas {
+    display: block;
+    border-radius: 12px;
+    box-shadow: 0 0 60px rgba(60, 110, 255, .25), 0 0 8px rgba(0,0,0,.8);
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<script>
+/* ============================================================================
+ * Ball Royale (볼 배틀로열) — physics engine
+ * ----------------------------------------------------------------------------
+ * Plain ES2020. No libraries, no DOM access, no imports/exports.
+ * Public API is attached to window.PHYS:
+ *
+ *   PHYS.step(balls, obstacles, dt, events, opts)
+ *     balls     : array of { id, name, color, x, y, vx, vy, r, alive, hp,
+ *                 trail } — updated IN PLACE. 'trail' is rendering-only and
+ *                 is never read or written here.
+ *     obstacles : array of { type: 'rect' | 'seg' | 'peg' | 'bumper' |
+ *                 'spike' | 'blade' | 'fan', ... }. Blade angles are
+ *                 advanced by this module every step.
+ *     dt        : timestep in seconds (callers typically use ~1/120 substeps).
+ *     events    : array that plain FX/sound events are pushed onto.
+ *     opts      : { W, H, gravity } — arena size in px, gravity in px/s^2.
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ */
+  /* Tunables                                                            */
+  /* ------------------------------------------------------------------ */
+  const TWO_PI = Math.PI * 2;
+
+  const WALL_RESTITUTION  = 0.6;   // arena walls (left/right/top)
+  const SEG_RESTITUTION   = 0.55;  // line segments (capsules)
+  const PEG_RESTITUTION   = 0.95;  // bouncy pegs
+  const BALL_RESTITUTION  = 0.85;  // ball vs ball
+  const RECT_RESTITUTION  = 0.5;   // solid / conveyor rects
+  const ICE_RESTITUTION   = 0.1;   // slippery ice rects
+
+  const FRICTION_SOLID    = 0.94;  // fraction of tangential velocity kept
+  const FRICTION_CONVEYOR = 0.98;  // (ice keeps almost everything)
+  const FRICTION_ICE      = 0.999;
+
+  const CONVEYOR_ACCEL    = 600;   // px/s^2 along the conveyor direction
+  const AIR_DRAG          = 0.999;// velocity multiplier per substep (~11%/s)
+
+  const HARD_IMPACT_SPEED = 700;   // impact-damage threshold (rect/seg/peg/wall)
+  const HARD_IMPACT_COEF  = 0.03;  // dmg = (speed - threshold) * coef ...
+  const HARD_IMPACT_CAP   = 20;    // ... capped
+  const BALL_HIT_SPEED    = 650;   // ball-vs-ball mutual damage threshold
+  const BALL_HIT_COEF     = 0.035;
+  const BALL_HIT_CAP      = 25;
+
+  const EVENT_SPEED       = 250;   // min impact speed for bounce/wall events
+  const SPEED_CAP         = 2200;  // hard clamp on |velocity|
+  const BUMPER_SPEED_CAP  = 1400;  // cap on bumper-launched speed
+  const BUMPER_DAMAGE     = 5;     // hp lost per bumper hit
+
+  const PIT_MARGIN        = 40;    // px below H before a ball is pit-killed
+  const SPIKE_SHRINK      = 4;     // spike kill zone shrunk per side (px)
+
+  const SLOW_SPEED        = 25;    // stuck detection: speed below this ...
+  const SLOW_TIME         = 3;     // ... sustained for this many seconds
+  const RELAX_ITERS       = 2;     // collision-resolution passes per step
+
+  /* Scratch point reused by closest-point queries (avoids allocation churn). */
+  const _cp = { x: 0, y: 0 };
+
+  /* ------------------------------------------------------------------ */
+  /* Small helpers                                                       */
+  /* ------------------------------------------------------------------ */
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  /** Closest point on segment (x1,y1)-(x2,y2) to (px,py); result in _cp. */
+  function closestPointOnSeg(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-9) { _cp.x = x1; _cp.y = y1; return _cp; } // degenerate seg
+    let t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+    t = clamp(t, 0, 1);
+    _cp.x = x1 + dx * t;
+    _cp.y = y1 + dy * t;
+    return _cp;
+  }
+
+  /** Mark a ball dead and emit its kill event. Idempotent. */
+  function killBall(ball, events, reason) {
+    if (!ball.alive) return;
+    ball.alive = false;
+    ball.hp = 0;
+    ball.vx = 0;
+    ball.vy = 0;
+    events.push({
+      type: 'kill', x: ball.x, y: ball.y,
+      ballId: ball.id, color: ball.color, reason: reason
+    });
+  }
+
+  /** Rule 7: hard impacts (> HARD_IMPACT_SPEED) chip HP; may kill. */
+  function applyImpactDamage(ball, impact, events) {
+    if (impact <= HARD_IMPACT_SPEED) return;
+    const dmg = Math.min((impact - HARD_IMPACT_SPEED) * HARD_IMPACT_COEF, HARD_IMPACT_CAP);
+    ball.hp -= dmg;
+    if (ball.hp <= 0) killBall(ball, events, 'damage');
+  }
+
+  /** Emit a 'bounce' event when an impact is loud enough. */
+  function pushBounce(events, ball, x, y, speed) {
+    if (speed > EVENT_SPEED) {
+      events.push({ type: 'bounce', x: x, y: y, ballId: ball.id, color: ball.color, speed: speed });
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Blades & zone forces                                                */
+  /* ------------------------------------------------------------------ */
+
+  /** Rule 1: rotate every blade by speed * dt. */
+  function advanceBlades(obstacles, dt) {
+    for (const ob of obstacles) {
+      if (ob.type !== 'blade') continue;
+      ob.angle = (ob.angle || 0) + (ob.speed || 0) * dt;
+      if (ob.angle > TWO_PI) ob.angle -= TWO_PI;
+      else if (ob.angle < -TWO_PI) ob.angle += TWO_PI;
+    }
+  }
+
+  /** Fan zones and conveyor drive, applied once per step (force phase). */
+  function applyZoneForces(ball, obstacles, dt) {
+    for (const ob of obstacles) {
+      if (ob.type === 'fan') {
+        // Force acts while the ball CENTER is inside the rectangular zone.
+        if (ball.x >= ob.x && ball.x <= ob.x + ob.w &&
+            ball.y >= ob.y && ball.y <= ob.y + ob.h) {
+          const f = ob.force || 1000;
+          if (ob.dir === 'up') ball.vy -= f * dt;
+          else if (ob.dir === 'down') ball.vy += f * dt;
+          else if (ob.dir === 'left') ball.vx -= f * dt;
+          else if (ob.dir === 'right') ball.vx += f * dt;
+        }
+      } else if (ob.type === 'rect' && ob.kind === 'conveyor') {
+        // Drive balls that rest on / slide along the conveyor's TOP surface
+        // (y grows downward, so "top" is the rect's y edge).
+        if (ball.x + ball.r > ob.x && ball.x - ball.r < ob.x + ob.w) {
+          const bottom = ball.y + ball.r;
+          if (bottom >= ob.y - 4 && bottom <= ob.y + 10) {
+            ball.vx += (ob.dir || 1) * CONVEYOR_ACCEL * dt;
+          }
+        }
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Obstacle collisions                                                 */
+  /* ------------------------------------------------------------------ */
+
+  /** Rule 4: circle vs AABB (rect). Restitution/friction per kind. */
+  function collideRect(ball, rect, events) {
+    const cx = clamp(ball.x, rect.x, rect.x + rect.w);
+    const cy = clamp(ball.y, rect.y, rect.y + rect.h);
+    const dx = ball.x - cx;
+    const dy = ball.y - cy;
+    const distSq = dx * dx + dy * dy;
+    if (distSq > ball.r * ball.r) return;
+
+    let nx, ny, pen;
+    const dist = Math.sqrt(distSq);
+    if (dist < 1e-6) {
+      // Center is inside the rect: escape through the shallowest face.
+      const left = ball.x - rect.x;
+      const right = rect.x + rect.w - ball.x;
+      const top = ball.y - rect.y;
+      const bottom = rect.y + rect.h - ball.y;
+      const m = Math.min(left, right, top, bottom);
+      pen = ball.r;
+      if (m === top) { nx = 0; ny = -1; pen += top; }
+      else if (m === bottom) { nx = 0; ny = 1; pen += bottom; }
+      else if (m === left) { nx = -1; ny = 0; pen += left; }
+      else { nx = 1; ny = 0; pen += right; }
+    } else {
+      nx = dx / dist;
+      ny = dy / dist;
+      pen = ball.r - dist;
+    }
+
+    // Positional correction so the ball never sinks into the rect.
+    ball.x += nx * pen;
+    ball.y += ny * pen;
+
+    const vn = ball.vx * nx + ball.vy * ny; // < 0 means moving into surface
+    if (vn >= 0) return;
+    const impact = -vn;
+
+    const kind = rect.kind || 'solid';
+    const e = kind === 'ice' ? ICE_RESTITUTION : RECT_RESTITUTION;
+    ball.vx -= (1 + e) * vn * nx;
+    ball.vy -= (1 + e) * vn * ny;
+
+    // Tangential friction (ice barely slows a sliding ball).
+    const vnAfter = ball.vx * nx + ball.vy * ny;
+    const tx = ball.vx - vnAfter * nx;
+    const ty = ball.vy - vnAfter * ny;
+    const fr = kind === 'ice' ? FRICTION_ICE
+             : kind === 'conveyor' ? FRICTION_CONVEYOR
+             : FRICTION_SOLID;
+    ball.vx = vnAfter * nx + tx * fr;
+    ball.vy = vnAfter * ny + ty * fr;
+
+    applyImpactDamage(ball, impact, events);
+    pushBounce(events, ball, cx, cy, impact);
+  }
+
+  /** Rule 5: circle vs capsule segment (thick line). */
+  function collideSeg(ball, seg, events) {
+    const cp = closestPointOnSeg(ball.x, ball.y, seg.x1, seg.y1, seg.x2, seg.y2);
+    const cpx = cp.x, cpy = cp.y; // _cp may be reused; snapshot first
+    const dx = ball.x - cpx;
+    const dy = ball.y - cpy;
+    const rad = ball.r + (seg.th || 8) * 0.5;
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= rad * rad) return;
+
+    let nx, ny, pen;
+    const dist = Math.sqrt(distSq);
+    if (dist < 1e-6) {
+      // Degenerate: center exactly on the capsule axis — use segment normal.
+      const sx = seg.x2 - seg.x1, sy = seg.y2 - seg.y1;
+      const sl = Math.sqrt(sx * sx + sy * sy) || 1;
+      nx = -sy / sl; ny = sx / sl;
+      pen = rad;
+    } else {
+      nx = dx / dist; ny = dy / dist;
+      pen = rad - dist;
+    }
+    ball.x += nx * pen;
+    ball.y += ny * pen;
+
+    const vn = ball.vx * nx + ball.vy * ny;
+    if (vn >= 0) return;
+    const impact = -vn;
+    ball.vx -= (1 + SEG_RESTITUTION) * vn * nx;
+    ball.vy -= (1 + SEG_RESTITUTION) * vn * ny;
+
+    applyImpactDamage(ball, impact, events);
+    pushBounce(events, ball, cpx, cpy, impact);
+  }
+
+  /** Rule 6: circle vs circular peg (bouncy). */
+  function collidePeg(ball, peg, events) {
+    const pr = peg.r || 10;
+    const dx = ball.x - peg.x;
+    const dy = ball.y - peg.y;
+    const rad = ball.r + pr;
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= rad * rad) return;
+
+    const dist = Math.sqrt(distSq);
+    let nx, ny;
+    if (dist < 1e-6) { nx = 0; ny = -1; } // exactly coincident: pop upward
+    else { nx = dx / dist; ny = dy / dist; }
+
+    // Positional correction.
+    ball.x = peg.x + nx * rad;
+    ball.y = peg.y + ny * rad;
+
+    const vn = ball.vx * nx + ball.vy * ny;
+    if (vn >= 0) return;
+    const impact = -vn;
+    ball.vx -= (1 + PEG_RESTITUTION) * vn * nx;
+    ball.vy -= (1 + PEG_RESTITUTION) * vn * ny;
+
+    applyImpactDamage(ball, impact, events);
+    pushBounce(events, ball, peg.x + nx * pr, peg.y + ny * pr, impact);
+  }
+
+  /** Rule 8: bumper — reflect + speed*power boost (capped), 5 dmg, event. */
+  function collideBumper(ball, b, events) {
+    const dx = ball.x - b.x;
+    const dy = ball.y - b.y;
+    const rad = ball.r + b.r;
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= rad * rad) return;
+
+    const dist = Math.sqrt(distSq);
+    let nx, ny;
+    if (dist < 1e-6) { nx = 0; ny = -1; }
+    else { nx = dx / dist; ny = dy / dist; }
+
+    // Snap the ball onto the bumper surface (never sink in).
+    ball.x = b.x + nx * rad;
+    ball.y = b.y + ny * rad;
+
+    // Only launch balls that are moving INTO the bumper.
+    const vn = ball.vx * nx + ball.vy * ny;
+    if (vn >= 0) return;
+
+    // Reflect about the contact normal, then scale to speed * power.
+    let rx = ball.vx - 2 * vn * nx;
+    let ry = ball.vy - 2 * vn * ny;
+    const sp = Math.sqrt(rx * rx + ry * ry);
+    const target = Math.min(sp * (b.power || 1.5), BUMPER_SPEED_CAP);
+    if (sp > 1e-6) {
+      ball.vx = (rx / sp) * target;
+      ball.vy = (ry / sp) * target;
+    } else {
+      ball.vx = nx * target;
+      ball.vy = ny * target;
+    }
+
+    ball.hp -= BUMPER_DAMAGE;
+    events.push({ type: 'bumper', x: ball.x, y: ball.y, ballId: ball.id, color: ball.color });
+    if (ball.hp <= 0) killBall(ball, events, 'damage');
+  }
+
+  /** Rule 9: spike kill zone (center inside zone shrunk by 4px per side). */
+  function checkSpike(ball, sp, events) {
+    const x0 = sp.x + SPIKE_SHRINK;
+    const y0 = sp.y + SPIKE_SHRINK;
+    const x1 = sp.x + sp.w - SPIKE_SHRINK;
+    const y1 = sp.y + sp.h - SPIKE_SHRINK;
+    if (ball.x >= x0 && ball.x <= x1 && ball.y >= y0 && ball.y <= y1) {
+      killBall(ball, events, 'spike');
+    }
+  }
+
+  /** Rule 10: rotating blade bar (capsule) — overlap means elimination. */
+  function checkBlade(ball, bl, events) {
+    const ang = bl.angle || 0;
+    const cos = Math.cos(ang), sin = Math.sin(ang);
+    const len = bl.len || 90;
+    // One-sided: from hub to tip. Two-sided: through both tips.
+    let x1 = bl.cx + cos * len, y1 = bl.cy + sin * len;
+    let x2, y2;
+    if (bl.twoSided) { x2 = bl.cx - cos * len; y2 = bl.cy - sin * len; }
+    else { x2 = bl.cx; y2 = bl.cy; }
+
+    const cp = closestPointOnSeg(ball.x, ball.y, x1, y1, x2, y2);
+    const dx = ball.x - cp.x;
+    const dy = ball.y - cp.y;
+    const rad = ball.r + (bl.th || 10) * 0.5;
+    if (dx * dx + dy * dy < rad * rad) {
+      killBall(ball, events, 'blade');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* World bounds & ball-vs-ball                                         */
+  /* ------------------------------------------------------------------ */
+
+  function wallImpact(ball, impact, x, y, events) {
+    applyImpactDamage(ball, impact, events); // rule 7 covers walls too
+    if (impact > EVENT_SPEED) {
+      events.push({ type: 'wall', x: x, y: y, ballId: ball.id, color: ball.color, speed: impact });
+    }
+  }
+
+  /** Rule 3: side/top walls bounce; the bottom is open (pit handled elsewhere). */
+  function collideWalls(ball, events, W) {
+    if (ball.x - ball.r < 0) {
+      ball.x = ball.r;
+      if (ball.vx < 0) {
+        const impact = -ball.vx;
+        ball.vx = -ball.vx * WALL_RESTITUTION;
+        wallImpact(ball, impact, 0, ball.y, events);
+      }
+    }
+    if (ball.x + ball.r > W) {
+      ball.x = W - ball.r;
+      if (ball.vx > 0) {
+        const impact = ball.vx;
+        ball.vx = -ball.vx * WALL_RESTITUTION;
+        wallImpact(ball, impact, W, ball.y, events);
+      }
+    }
+    if (ball.y - ball.r < 0) {
+      ball.y = ball.r;
+      if (ball.vy < 0) {
+        const impact = -ball.vy;
+        ball.vy = -ball.vy * WALL_RESTITUTION;
+        wallImpact(ball, impact, ball.x, 0, events);
+      }
+    }
+  }
+
+  /** Rule 11: impulse-based ball vs ball collision. */
+  function collideBalls(balls, events) {
+    for (let i = 0; i < balls.length; i++) {
+      const a = balls[i];
+      if (!a.alive) continue;
+      for (let j = i + 1; j < balls.length; j++) {
+        const b = balls[j];
+        if (!b.alive) continue;
+
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const rad = a.r + b.r;
+        const distSq = dx * dx + dy * dy;
+        if (distSq >= rad * rad) continue;
+
+        const dist = Math.sqrt(distSq);
+        let nx, ny;
+        if (dist < 1e-6) { nx = 1; ny = 0; } // coincident centers: arbitrary axis
+        else { nx = dx / dist; ny = dy / dist; }
+        const pen = rad - dist;
+
+        // Mass proportional to r^2; positional correction split by inv mass.
+        const invA = 1 / (a.r * a.r);
+        const invB = 1 / (b.r * b.r);
+        const invSum = invA + invB;
+        const corrA = pen * (invA / invSum);
+        const corrB = pen * (invB / invSum);
+        a.x -= nx * corrA; a.y -= ny * corrA;
+        b.x += nx * corrB; b.y += ny * corrB;
+
+        // Relative velocity along the contact normal (n points a -> b).
+        const rvx = b.vx - a.vx;
+        const rvy = b.vy - a.vy;
+        const vn = rvx * nx + rvy * ny;
+        if (vn >= 0) continue; // already separating
+        const impact = -vn;
+
+        pushBounce(events, a, a.x + nx * a.r, a.y + ny * a.r, impact);
+
+        // Elastic impulse.
+        const jImp = -(1 + BALL_RESTITUTION) * vn / invSum;
+        a.vx -= jImp * invA * nx; a.vy -= jImp * invA * ny;
+        b.vx += jImp * invB * nx; b.vy += jImp * invB * ny;
+
+        // Violent collisions hurt BOTH balls.
+        if (impact > BALL_HIT_SPEED) {
+          const dmg = Math.min((impact - BALL_HIT_SPEED) * BALL_HIT_COEF, BALL_HIT_CAP);
+          a.hp -= dmg;
+          b.hp -= dmg;
+          if (a.hp <= 0) killBall(a, events, 'damage');
+          if (b.hp <= 0) killBall(b, events, 'damage');
+        }
+
+        if (!a.alive) break; // a died — stop pairing it
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Post-step safety                                                    */
+  /* ------------------------------------------------------------------ */
+
+  /** NaN guards, hard speed clamp, keep centers horizontally in the arena. */
+  function sanitize(ball, W, H) {
+    if (!Number.isFinite(ball.x) || !Number.isFinite(ball.y)) {
+      ball.x = W * 0.5;
+      ball.y = H * 0.2;
+    }
+    if (!Number.isFinite(ball.vx)) ball.vx = 0;
+    if (!Number.isFinite(ball.vy)) ball.vy = 0;
+
+    const spSq = ball.vx * ball.vx + ball.vy * ball.vy;
+    if (spSq > SPEED_CAP * SPEED_CAP) {
+      const s = SPEED_CAP / Math.sqrt(spSq);
+      ball.vx *= s;
+      ball.vy *= s;
+    }
+
+    ball.x = clamp(ball.x, ball.r, W - ball.r);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Main step                                                           */
+  /* ------------------------------------------------------------------ */
+
+  function step(balls, obstacles, dt, events, opts) {
+    if (!Array.isArray(balls) || balls.length === 0) return;
+    if (!Array.isArray(obstacles)) obstacles = [];
+    if (!Array.isArray(events)) return;
+    opts = opts || {};
+    const W = Number.isFinite(opts.W) ? opts.W : 960;
+    const H = Number.isFinite(opts.H) ? opts.H : 1280;
+    const gravity = Number.isFinite(opts.gravity) ? opts.gravity : 1400;
+    if (!Number.isFinite(dt) || dt <= 0) return;
+    dt = Math.min(dt, 0.05); // safety clamp against huge frame hitches
+
+    // 1. Advance rotating blades.
+    advanceBlades(obstacles, dt);
+
+    // 2. Forces (gravity, fans, conveyors) + integration + air drag.
+    for (const ball of balls) {
+      if (!ball.alive) continue;
+      if (typeof ball.slowTime !== 'number') ball.slowTime = 0;
+
+      ball.vy += gravity * dt;
+      applyZoneForces(ball, obstacles, dt);
+
+      ball.x += ball.vx * dt;
+      ball.y += ball.vy * dt;
+
+      ball.vx *= AIR_DRAG;
+      ball.vy *= AIR_DRAG;
+    }
+
+    // Kill zones: pit (open bottom), spikes, blades — checked before physics.
+    for (const ball of balls) {
+      if (!ball.alive) continue;
+      if (ball.y - ball.r > H + PIT_MARGIN) {
+        killBall(ball, events, 'pit');
+        continue;
+      }
+      for (const ob of obstacles) {
+        if (!ball.alive) break;
+        if (ob.type === 'spike') checkSpike(ball, ob, events);
+        else if (ob.type === 'blade') checkBlade(ball, ob, events);
+      }
+    }
+
+    // 3. Collision resolution, relaxed over a couple of iterations.
+    for (let it = 0; it < RELAX_ITERS; it++) {
+      for (const ball of balls) {
+        if (!ball.alive) continue;
+        for (const ob of obstacles) {
+          if (!ball.alive) break; // impact damage may have killed the ball
+          if (ob.type === 'rect') collideRect(ball, ob, events);
+          else if (ob.type === 'seg') collideSeg(ball, ob, events);
+          else if (ob.type === 'peg') collidePeg(ball, ob, events);
+        }
+        if (ball.alive) collideWalls(ball, events, W);
+      }
+      collideBalls(balls, events);
+    }
+
+    // 4. Bumpers (once per step so damage applies per contact, not per pass).
+    for (const ball of balls) {
+      if (!ball.alive) continue;
+      for (const ob of obstacles) {
+        if (ob.type === 'bumper') collideBumper(ball, ob, events);
+        if (!ball.alive) break;
+      }
+    }
+
+    // 5. Stuck prevention + final safety pass.
+    for (const ball of balls) {
+      if (!ball.alive) continue;
+
+      // Rule 12: nudge balls that have been crawling for > 4 continuous s.
+      const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+      if (speed < SLOW_SPEED) {
+        ball.slowTime += dt;
+        if (ball.slowTime >= SLOW_TIME) {
+          // Escalating kick: every consecutive nudge while still stuck gets
+          // stronger (level 3 = ~180px hop + 700px/s sideways), so wedge
+          // pockets (peg-top-to-peg-top, ramp-end corners, flat floors)
+          // always release the ball within a couple of attempts.
+          const lvl = Math.min(ball.nudgeLevel || 0, 3);
+          ball.nudgeLevel = lvl + 1;
+          ball.vx += (Math.random() < 0.5 ? -1 : 1) * (180 + lvl * 150 + Math.random() * 120);
+          ball.vy -= 420 + lvl * 130;
+          ball.slowTime = 0;
+        }
+      } else {
+        ball.slowTime = 0;
+        ball.nudgeLevel = 0;
+      }
+
+      sanitize(ball, W, H);
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Public API                                                          */
+  /* ------------------------------------------------------------------ */
+  const PHYS = { step: step };
+
+  if (typeof window !== 'undefined') {
+    window.PHYS = PHYS;
+  }
+})();
+
+</script>
+
+<script>
+/* ============================================================================
+ * level.js — Ball Royale (볼 배틀로열)
+ * Level layout, ball spawning, and round rules.
+ * Plain ES2020, no libraries, no DOM. Everything attaches to window.LEVEL.
+ *
+ * World: 960 x 1280. The bottom (y > H) is an open pit — balls that fall
+ * out are eliminated. Spawn area (y < 150) is kept free of obstacles.
+ * ========================================================================= */
+(function () {
+  'use strict';
+
+  const W = 960;
+  const H = 1280;
+
+  // Ball colors in id order (0..7)
+  const COLORS = [
+    '#ff4d4d', '#ff9f1a', '#ffe61a', '#3ddc5a',
+    '#2ee6d6', '#38a1ff', '#a05cff', '#ff5cd0'
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Ball geometry helpers
+  // ---------------------------------------------------------------------------
+
+  // Deterministic radius per id, always within 15..20.
+  function radiusFor(id) {
+    return 15 + ((id * 7) % 6);
+  }
+
+  // Spawn x spread evenly across 140..820 for ids 0..7.
+  function spawnX(id) {
+    return 140 + id * ((820 - 140) / 7);
+  }
+
+  // Spawn y alternates 60 / 90 by id parity.
+  function spawnY(id) {
+    return 60 + (id % 2) * 30;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Balls
+  // ---------------------------------------------------------------------------
+
+  // Fresh array of 8 ball objects (ids 0-7, names '1P'..'8P').
+  function makeBalls() {
+    const balls = [];
+    for (let id = 0; id < 8; id++) {
+      balls.push({
+        id: id,
+        name: (id + 1) + 'P',
+        color: COLORS[id],
+        x: spawnX(id),
+        y: spawnY(id),
+        vx: 0,
+        vy: 0,
+        r: radiusFor(id),
+        alive: true,
+        hp: 100,
+        trail: []
+      });
+    }
+    return balls;
+  }
+
+  // Place/reset balls at their start positions:
+  // even spread + small jitter, small random vx (-60..60), vy = 0,
+  // and restore alive/hp/trail.
+  function spawnBalls(balls) {
+    for (let i = 0; i < balls.length; i++) {
+      const b = balls[i];
+      const jitter = (Math.random() * 2 - 1) * 15; // ±15px
+      b.x = spawnX(b.id) + jitter;
+      b.y = spawnY(b.id);
+      b.vx = -60 + Math.random() * 120; // -60..60
+      b.vy = 0;
+      b.alive = true;
+      b.hp = 100;
+      b.trail = [];
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Obstacle builder helpers (used by makeObstacles)
+  // ---------------------------------------------------------------------------
+
+  // One staggered peg row at height y. offset = 0 (base) or 60 (shifted).
+  // skipSet lists x positions to omit (creates pass-through gaps).
+  function pegRow(y, offset, skipSet) {
+    const pegs = [];
+    for (let x = 80 + offset; x <= 880; x += 120) {
+      if (skipSet && skipSet.has(x)) continue;
+      pegs.push({ type: 'peg', x: x, y: y, r: 10 });
+    }
+    return pegs;
+  }
+
+  // A horizontal run of rectangular spikes split into segments (gaps between).
+  // segments = [[x, w], ...]
+  function spikeRun(y, segments, h) {
+    const hh = h || 18;
+    return segments.map(function (s) {
+      return { type: 'spike', x: s[0], y: y, w: s[1], h: hh };
+    });
+  }
+
+  // Vertical pillar; optionally capped with a spike on top.
+  function pillar(x, y, w, h, cap) {
+    const list = [{ type: 'rect', x: x, y: y, w: w, h: h, kind: 'solid' }];
+    if (cap) {
+      list.push({ type: 'spike', x: x - 8, y: y - 18, w: w + 16, h: 18 });
+    }
+    return list;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Arena layout — a multi-stage vertical course, roughly symmetric.
+  // Every call returns brand-new objects (fresh copies).
+  // Total obstacle count: 65 (< 90).
+  // ---------------------------------------------------------------------------
+
+  function makeObstacles() {
+    const obs = [];
+
+    // === Stage 1 (y 150-430): Peg field =====================================
+    // Staggered rows every 55px; middle rows have center gaps so balls can
+    // fall through. 32 pegs total.
+    obs.push.apply(obs, pegRow(175, 0));                          // 7 pegs
+    obs.push.apply(obs, pegRow(230, 60, new Set([140, 860])));    // 5 pegs (ends skipped: ramp-start pockets)
+    obs.push.apply(obs, pegRow(285, 0, new Set([440, 560])));     // 5 pegs (center gap)
+    obs.push.apply(obs, pegRow(340, 60, new Set([500])));         // 6 pegs (center gap)
+    obs.push.apply(obs, pegRow(395, 0));                          // 7 pegs
+
+    // Deflector ramps: two side ramps near the top, two center V-funnels
+    // feeding the middle gap. 4 segs.
+    // Ramp tips kept >= 60px from the nearest peg so no rest-pocket forms
+    // between a tip and a peg (stable trap for slow balls).
+    obs.push({ type: 'seg', x1: 140, y1: 240, x2: 260, y2: 290, th: 8 });
+    obs.push({ type: 'seg', x1: 820, y1: 240, x2: 740, y2: 290, th: 8 });
+    obs.push({ type: 'seg', x1: 350, y1: 395, x2: 450, y2: 430, th: 8 });
+    obs.push({ type: 'seg', x1: 610, y1: 395, x2: 510, y2: 430, th: 8 });
+
+    // === Stage 2 (y 460-640): Spike gauntlet ================================
+    // Row A (y=470): fully open. The peg field scatters balls across the whole
+    // width at high speed, so any solid row here (or a bumper that grinds HP
+    // via repeated chip damage) would be a meat grinder. The real gate is
+    // row B, where wide gaps + conveyors keep the flow alive.
+    // Row B (y=590): wide gaps at 90-330, 400-610, 680-880 (~70% open).
+    obs.push.apply(obs, spikeRun(590, [[0, 90], [330, 70], [610, 70], [880, 80]]));
+    // Conveyor shelves between the rows steer landed balls into row-B gaps:
+    // conv1 pushes LEFT (drops at x=230 into gap 110-330), conv2 pushes RIGHT
+    // (drops at x=740 into gap 700-880).
+    obs.push({ type: 'rect', x: 230, y: 525, w: 220, h: 14, kind: 'conveyor', dir: -1 });
+    obs.push({ type: 'rect', x: 520, y: 525, w: 220, h: 14, kind: 'conveyor', dir: 1 });
+
+    // === Stage 3 (y 680-900): Blade & bumper zone ===========================
+    // Two rotating blades; sweep radii 110px leave wide gaps between them and
+    // the walls, so no path can be fully walled off.
+    obs.push({ type: 'blade', cx: 300, cy: 760, len: 110, angle: 0, speed: 2.2,  th: 10, twoSided: true });
+    obs.push({ type: 'blade', cx: 660, cy: 800, len: 110, angle: 0, speed: -1.9, th: 10, twoSided: true });
+
+    // Bumper slalom cluster (4 bumpers weaving between the blades).
+    obs.push({ type: 'bumper', x: 480, y: 690, r: 22, power: 1.5 });
+    obs.push({ type: 'bumper', x: 430, y: 790, r: 22, power: 1.5 });
+    obs.push({ type: 'bumper', x: 500, y: 860, r: 22, power: 1.5 });
+    obs.push({ type: 'bumper', x: 600, y: 690, r: 22, power: 1.5 });
+
+    // Left fan wall: pushes stray balls back into play toward the right.
+    obs.push({ type: 'fan', x: 60, y: 700, w: 160, h: 200, force: 900, dir: 'right' });
+
+    // === Stage 4 (y 940-1120): Pillar maze ==================================
+    // Four pillars form 5 lanes (widths 180/174/174/154/134 — all ≥ 90px).
+    // Two pillars are spike-capped. Two diagonal seg deflectors steer balls
+    // into the middle lanes.
+    obs.push.apply(obs, pillar(180, 950, 36, 160, true));
+    obs.push.apply(obs, pillar(390, 970, 36, 140, false));
+    obs.push.apply(obs, pillar(600, 950, 36, 160, true));
+    obs.push.apply(obs, pillar(790, 980, 36, 130, false));
+    obs.push({ type: 'seg', x1: 240, y1: 920, x2: 350, y2: 985, th: 8 });
+    obs.push({ type: 'seg', x1: 720, y1: 920, x2: 650, y2: 985, th: 8 });
+
+    // === Stage 5 (bottom, y 1150-1280): Floor platforms + pits ==============
+    // Three platforms (tops at y=1200) separated by NARROW pit gaps:
+    //   gap 265-310 (45px), gap 565-615 (50px), gap 890-945 (55px).
+    // Narrow gaps keep the floor a "final stand" instead of a meat grinder —
+    // survivors converge here and the storm decides the endgame.
+    obs.push({ type: 'rect', x: 0,   y: 1200, w: 265, h: 80, kind: 'solid' });
+    obs.push({ type: 'rect', x: 310, y: 1200, w: 255, h: 80, kind: 'solid' });
+    obs.push({ type: 'rect', x: 615, y: 1200, w: 275, h: 80, kind: 'solid' });
+
+    // Floor blade hovering over the middle platform — landed balls are risky.
+    obs.push({ type: 'blade', cx: 480, cy: 1110, len: 80, angle: 0, speed: 2.4, th: 10, twoSided: true });
+    // Spike strip on the right edge of the left platform.
+    obs.push({ type: 'spike', x: 200, y: 1182, w: 50, h: 18 });
+
+    return obs;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Storm rule (endgame pressure)
+  // Before STORM_START (55s): nothing. After: all alive balls take damage
+  // ramping linearly 0 -> 8 hp/s between 55s and 110s, then constant 8 hp/s.
+  // Returns an array of kill events for balls the storm finished off.
+  // ---------------------------------------------------------------------------
+
+  const STORM_START = 55;   // seconds
+  const STORM_FULL  = 110;  // seconds — ramp completes here
+  const STORM_DPS   = 8;    // max damage per second
+
+  function applyStorm(balls, dt, elapsed) {
+    const events = [];
+    if (elapsed < STORM_START) return events;
+
+    // Linear damage ramp from STORM_START to STORM_FULL, then constant.
+    let dps;
+    if (elapsed < STORM_FULL) {
+      dps = STORM_DPS * (elapsed - STORM_START) / (STORM_FULL - STORM_START);
+    } else {
+      dps = STORM_DPS;
+    }
+
+    for (let i = 0; i < balls.length; i++) {
+      const b = balls[i];
+      if (!b.alive) continue;
+      b.hp -= dps * dt;
+      if (b.hp <= 0) {
+        b.hp = 0;
+        b.alive = false;
+        events.push({
+          type: 'kill',
+          x: b.x,
+          y: b.y,
+          ballId: b.id,
+          color: b.color,
+          reason: 'damage'
+        });
+      }
+    }
+    return events;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public API
+  // ---------------------------------------------------------------------------
+
+  window.LEVEL = {
+    W: W,
+    H: H,
+    STORM_START: STORM_START,
+    STORM_FULL: STORM_FULL,
+    TIME_LIMIT: 150,
+    KILL_TEXT: {
+      spike:  '가시에 뽑혔다',
+      blade:  '날에 잘렸다',
+      pit:    '투입구로 떨어졌다',
+      damage: '충격으로 파괴됐다'
+    },
+    makeBalls: makeBalls,
+    makeObstacles: makeObstacles,
+    spawnBalls: spawnBalls,
+    applyStorm: applyStorm
+  };
+})();
+
+</script>
+
+<script>
+/* =====================================================================
+ * render.js — "볼 배틀로열" (Ball Royale) canvas-2D rendering layer.
+ * Pure ES2020, no libraries, no DOM access (only the passed-in ctx).
+ * Exposes window.RENDER. All drawing is a pure function of (state, t);
+ * the only stored state lives inside Particles instances.
+ * World: W=960, H=1280 vertical neon arena.
+ * ===================================================================== */
+(() => {
+  'use strict';
+  const W = 960, H = 1280, TAU = Math.PI * 2;
+  // Korean-capable sans-serif stack (Malgun Gothic covers Hangul)
+  const FONT = '"Segoe UI", "Malgun Gothic", system-ui, sans-serif';
+
+  /* ------------------------- color helpers ------------------------- */
+
+  /** Parse '#rgb' / '#rrggbb' into {r,g,b}; falls back to white. */
+  function hexToRgb(hex) {
+    const fb = { r: 255, g: 255, b: 255 };
+    if (typeof hex !== 'string') return fb;
+    let s = hex.trim().replace('#', '');
+    if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+    if (s.length !== 6 || /[^0-9a-fA-F]/.test(s)) return fb;
+    const n = parseInt(s, 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+  /** Lighten (f>0) / darken (f<0) a hex color. */
+  const shade = (hex, f) => {
+    const { r, g, b } = hexToRgb(hex);
+    const m = (v) => (f >= 0 ? Math.round(v + (255 - v) * f) : Math.round(v * (1 + f)));
+    return `rgb(${m(r)},${m(g)},${m(b)})`;
+  };
+  /** Same hex color with a given alpha. */
+  const rgba = (hex, a) => { const { r, g, b } = hexToRgb(hex); return `rgba(${r},${g},${b},${a})`; };
+  /** Lerp between two hex colors, f in 0..1. */
+  const lerpColor = (ha, hb, f) => {
+    const A = hexToRgb(ha), B = hexToRgb(hb), k = Math.max(0, Math.min(1, f));
+    const m = (a, b) => Math.round(a + (b - a) * k);
+    return `rgb(${m(A.r, B.r)},${m(A.g, B.g)},${m(A.b, B.b)})`;
+  };
+  /** Rounded-rectangle path. */
+  function rr(ctx, x, y, w, h, r) {
+    const d = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + d, y);
+    ctx.arcTo(x + w, y, x + w, y + h, d);
+    ctx.arcTo(x + w, y + h, x, y + h, d);
+    ctx.arcTo(x, y + h, x, y, d);
+    ctx.arcTo(x, y, x + w, y, d);
+    ctx.closePath();
+  }
+
+  /* ------------------- Particles: sparks + rings ------------------- */
+
+  class Particles {
+    /** @param max hard cap on live particles (oldest dropped) */
+    constructor(max = 600) { this.max = max; this.items = []; }
+
+    /**
+     * Emit n sparks at (x,y); if opts.ring, also one expanding ring.
+     * opts: { speed, spread(rad, default full 360 around "up"), life,
+     *         size, gravity(px/s^2), ring, ringR, ringLife }
+     */
+    emit(x, y, color, n, opts = {}) {
+      const speed = opts.speed ?? 200, spread = opts.spread ?? TAU;
+      const life = opts.life ?? 0.6, size = opts.size ?? 3, gravity = opts.gravity ?? 0;
+      const base = -Math.PI / 2; // upward-ish bias
+      for (let i = 0; i < n; i++) {
+        const ang = base + (Math.random() - 0.5) * spread;
+        const sp = speed * (0.55 + Math.random() * 0.9); // speed jitter
+        const lf = life * (0.7 + Math.random() * 0.6);
+        this.items.push({
+          kind: 0, x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp,
+          life: lf, maxLife: lf, size: size * (0.7 + Math.random() * 0.6), gravity, color,
+        });
+      }
+      if (opts.ring) {
+        const lf = opts.ringLife ?? life;
+        this.items.push({ kind: 1, x, y, life: lf, maxLife: lf, maxR: opts.ringR ?? 64, color });
+      }
+      // Cap total particles — drop the oldest ones.
+      if (this.items.length > this.max) this.items.splice(0, this.items.length - this.max);
+    }
+
+    /** Advance simulation by dt seconds; removes dead particles. */
+    update(dt) {
+      const it = this.items;
+      for (let i = it.length - 1; i >= 0; i--) {
+        const p = it[i];
+        p.life -= dt;
+        if (p.life <= 0) { it.splice(i, 1); continue; }
+        if (p.kind === 0) { p.vy += p.gravity * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+      }
+    }
+
+    /** Draw all live particles (additive blending for a neon feel). */
+    draw(ctx) {
+      if (!this.items.length) return;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (const p of this.items) {
+        const k = Math.max(0, p.life / p.maxLife); // 1 -> 0
+        ctx.globalAlpha = k;
+        if (p.kind === 0) {
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, Math.max(0.5, p.size * (0.4 + 0.6 * k)), 0, TAU);
+          ctx.fill();
+        } else {
+          const pr = 1 - k, r = p.maxR * (1 - (1 - pr) * (1 - pr)); // ease-out grow
+          ctx.strokeStyle = p.color;
+          ctx.lineWidth = 2 + 2 * k;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, Math.max(1, r), 0, TAU);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    /** Remove every particle. */
+    clear() { this.items.length = 0; }
+  }
+
+  /* --------------------------- background --------------------------- */
+
+  /** Dark vertical gradient + subtle dot grid + soft vignette. */
+  function drawBackground(ctx, t) {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0b0e1a');
+    g.addColorStop(1, '#141a30');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    // subtle dot grid (one cheap fillStyle, gentle pulse)
+    ctx.fillStyle = `rgba(130,160,255,${(0.06 + 0.02 * Math.sin(t * 0.9)).toFixed(3)})`;
+    for (let gy = 48; gy < H; gy += 48)
+      for (let gx = 48; gx < W; gx += 48) ctx.fillRect(gx - 1, gy - 1, 2, 2);
+    // soft vignette
+    const v = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.72);
+    v.addColorStop(0, 'rgba(0,0,0,0)');
+    v.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = v;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  /* --------------------------- obstacles ---------------------------- */
+
+  /** Solid metal block: rounded fill + lighter top edge highlight. */
+  function drawSolidRect(ctx, o) {
+    rr(ctx, o.x, o.y, o.w, o.h, 8);
+    ctx.fillStyle = '#2a3150';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(130,150,210,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    const hh = Math.min(5, o.h * 0.3);
+    rr(ctx, o.x + 3, o.y + 2, Math.max(1, o.w - 6), hh, hh / 2);
+    ctx.fillStyle = 'rgba(190,205,255,0.22)';
+    ctx.fill();
+  }
+
+  /** Ice block: pale translucent blue + diagonal shine lines. */
+  function drawIceRect(ctx, o) {
+    rr(ctx, o.x, o.y, o.w, o.h, 8);
+    ctx.fillStyle = 'rgba(150,200,255,0.22)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(190,225,255,0.6)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.save(); // diagonal shine, clipped to the block
+    rr(ctx, o.x, o.y, o.w, o.h, 8);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(o.x + o.w * 0.15, o.y + o.h + 10);
+    ctx.lineTo(o.x + o.w * 0.55, o.y - 10);
+    ctx.moveTo(o.x + o.w * 0.45, o.y + o.h + 10);
+    ctx.lineTo(o.x + o.w * 0.85, o.y - 10);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Conveyor: dark base + chevrons animated in `dir` (1 | -1). */
+  function drawConveyor(ctx, o, t) {
+    rr(ctx, o.x, o.y, o.w, o.h, 8);
+    ctx.fillStyle = '#171c30';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,190,60,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.save();
+    rr(ctx, o.x + 2, o.y + 2, Math.max(1, o.w - 4), Math.max(1, o.h - 4), 6);
+    ctx.clip();
+    const dir = o.dir >= 0 ? 1 : -1;
+    const sp = 24, speed = 60, off = (t * speed) % sp; // animated offset
+    const ch = Math.min(o.h - 6, 18), cy = o.y + o.h / 2;
+    ctx.strokeStyle = 'rgba(255,194,61,0.85)';
+    ctx.lineWidth = 3;
+    ctx.lineJoin = ctx.lineCap = 'round';
+    const start = dir > 0 ? o.x - sp + off : o.x + o.w + sp - off;
+    const end = dir > 0 ? o.x + o.w + sp : o.x - sp;
+    for (let cx = start; dir > 0 ? cx <= end : cx >= end; cx += dir * sp) {
+      ctx.beginPath(); // chevron pointing along the movement direction
+      ctx.moveTo(cx - dir * 6, cy - ch / 2);
+      ctx.lineTo(cx + dir * 6, cy);
+      ctx.lineTo(cx - dir * 6, cy + ch / 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** Segment: thick round-capped line with metallic gradient + sheen. */
+  function drawSeg(ctx, o) {
+    ctx.save();
+    const g = ctx.createLinearGradient(o.x1, o.y1, o.x2, o.y2);
+    g.addColorStop(0, '#4a5578');
+    g.addColorStop(0.5, '#a7b2d6');
+    g.addColorStop(1, '#3a4260');
+    ctx.strokeStyle = g;
+    ctx.lineWidth = o.th;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(o.x1, o.y1);
+    ctx.lineTo(o.x2, o.y2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)'; // thin center highlight
+    ctx.lineWidth = Math.max(1, o.th * 0.25);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Peg: circle with radial highlight + soft halo glow (no shadowBlur). */
+  function drawPeg(ctx, o) {
+    const halo = ctx.createRadialGradient(o.x, o.y, o.r * 0.4, o.x, o.y, o.r * 2.1);
+    halo.addColorStop(0, 'rgba(140,170,255,0.22)');
+    halo.addColorStop(1, 'rgba(140,170,255,0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r * 2.1, 0, TAU);
+    ctx.fill();
+    const g = ctx.createRadialGradient(o.x - o.r * 0.35, o.y - o.r * 0.35, o.r * 0.15, o.x, o.y, o.r);
+    g.addColorStop(0, '#eef2ff');
+    g.addColorStop(0.5, '#8d99c9');
+    g.addColorStop(1, '#3a4166');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, TAU);
+    ctx.fill();
+  }
+
+  /** Bumper: pulsing glow ring (sin(t*4)) + magenta body + white core. */
+  function drawBumper(ctx, o, t) {
+    const pulse = 0.5 + 0.5 * Math.sin(t * 4);
+    ctx.save(); // shadowBlur used sparingly — bumpers only
+    ctx.shadowColor = 'rgba(255,45,120,0.9)';
+    ctx.shadowBlur = 10 + 10 * pulse;
+    ctx.strokeStyle = `rgba(255,45,120,${(0.35 + 0.4 * pulse).toFixed(3)})`;
+    ctx.lineWidth = 3 + 2 * pulse;
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r + 3 + 3 * pulse, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#ff2d78';
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.r * 0.45, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  /**
+   * Spike field: dark base body + red-hot triangles (~18px cells).
+   * Wide rect (w>=h): upward triangles across the top edge.
+   * Tall rect: outward-pointing triangles on both side edges.
+   */
+  function drawSpike(ctx, o) {
+    const { x, y, w, h } = o;
+    const CELL = 18, SH = 15; // cell size / spike length
+    rr(ctx, x, y, w, h, 4);
+    ctx.fillStyle = '#241220';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,80,80,0.35)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,90,90,0.4)'; // subtle glow edge
+    if (w >= h) {
+      const n = Math.max(1, Math.round(w / CELL)), cw = w / n;
+      const g = ctx.createLinearGradient(0, y - SH, 0, y);
+      g.addColorStop(0, '#ff3b3b');
+      g.addColorStop(1, '#7a1020');
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x0 = x + i * cw;
+        ctx.moveTo(x0 + 1, y + 1);
+        ctx.lineTo(x0 + cw / 2, y - SH);
+        ctx.lineTo(x0 + cw - 1, y + 1);
+        ctx.closePath();
+      }
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      const n = Math.max(1, Math.round(h / CELL)), chh = h / n;
+      const gl = ctx.createLinearGradient(x - SH, 0, x, 0);
+      const gr = ctx.createLinearGradient(x + w + SH, 0, x + w, 0);
+      gl.addColorStop(0, '#ff3b3b'); gl.addColorStop(1, '#7a1020');
+      gr.addColorStop(0, '#ff3b3b'); gr.addColorStop(1, '#7a1020');
+      for (let side = 0; side < 2; side++) {
+        const sx = side === 0 ? x : x + w, d = side === 0 ? -1 : 1;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const y0 = y + i * chh;
+          ctx.moveTo(sx - d, y0 + 1);
+          ctx.lineTo(sx + d * SH, y0 + chh / 2);
+          ctx.lineTo(sx - d, y0 + chh - 1);
+          ctx.closePath();
+        }
+        ctx.fillStyle = side === 0 ? gl : gr;
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+  }
+
+  /**
+   * Blade: rotating capsule bar around (cx,cy).
+   * `len` = arm length from the hub for BOTH modes (matches physics kill zone):
+   * one-sided spans 0..len, twoSided spans -len..+len.
+   */
+  function drawBlade(ctx, o) {
+    const { cx, cy, th } = o;
+    const two = !!o.twoSided;
+    const x0 = two ? -o.len : 0;
+    const barLen = two ? o.len * 2 : o.len;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(o.angle);
+    // capsule bar, metallic gradient across the thickness
+    const g = ctx.createLinearGradient(0, -th / 2, 0, th / 2);
+    g.addColorStop(0, '#6a7499');
+    g.addColorStop(0.45, '#d9e0f4');
+    g.addColorStop(0.6, '#9aa5c8');
+    g.addColorStop(1, '#39415f');
+    rr(ctx, x0, -th / 2, barLen, th, th / 2);
+    ctx.fillStyle = g;
+    ctx.fill();
+    // glowing cyan edge — fake glow: wide soft stroke + bright thin stroke
+    ctx.strokeStyle = 'rgba(70,220,255,0.22)';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(140,240,255,0.9)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    // center hub
+    const hr = th * 0.9;
+    const hg = ctx.createRadialGradient(-hr * 0.3, -hr * 0.3, hr * 0.1, 0, 0, hr);
+    hg.addColorStop(0, '#e6ebfa');
+    hg.addColorStop(0.6, '#67719a');
+    hg.addColorStop(1, '#262c45');
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.arc(0, 0, hr, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(10,12,22,0.8)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    // bolt (screw head with slot)
+    ctx.fillStyle = '#1c2133';
+    ctx.beginPath();
+    ctx.arc(0, 0, hr * 0.42, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(200,210,240,0.6)';
+    ctx.beginPath();
+    ctx.moveTo(-hr * 0.28, 0);
+    ctx.lineTo(hr * 0.28, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Fan: translucent zone + animated streaks + directional arrow icon. */
+  function drawFan(ctx, o, t) {
+    const { x, y, w, h, dir } = o;
+    const U = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] }[dir] || [0, -1];
+    const vertical = U[1] !== 0;
+    ctx.fillStyle = 'rgba(100,170,255,0.08)'; // translucent zone tint
+    ctx.fillRect(x, y, w, h);
+    ctx.save(); // dashed border
+    ctx.strokeStyle = 'rgba(110,180,255,0.3)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([7, 7]);
+    ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
+    ctx.restore();
+    // animated streak lines moving in the flow direction
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    const speed = 150, spacing = 26, span = vertical ? h : w;
+    const n = Math.ceil(span / spacing) + 1;
+    const rev = dir === 'up' || dir === 'left'; // reversed flow coordinate
+    ctx.strokeStyle = 'rgba(160,210,255,0.35)';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < n; i++) {
+      const jitter = (i * 53) % spacing; // deterministic per-streak offset
+      const phase = (t * speed + jitter * 3.7) % span;
+      const coord = rev ? span - phase : phase;
+      ctx.beginPath();
+      if (vertical) {
+        const px = x + 6 + ((i * 71) % Math.max(1, Math.floor(w - 12)));
+        const py = y + coord;
+        ctx.moveTo(px, py - 9);
+        ctx.lineTo(px, py + 9);
+      } else {
+        const py = y + 6 + ((i * 37) % Math.max(1, Math.floor(h - 12)));
+        const px = x + coord;
+        ctx.moveTo(px - 9, py);
+        ctx.lineTo(px + 9, py);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    // directional arrow icon at the zone's entry edge
+    const ex = x + w / 2 - U[0] * (w / 2 - 14);
+    const ey = y + h / 2 - U[1] * (h / 2 - 14);
+    const px2 = -U[1], py2 = U[0]; // perpendicular
+    ctx.strokeStyle = ctx.fillStyle = 'rgba(160,210,255,0.75)';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(ex, ey);
+    ctx.lineTo(ex + U[0] * 16, ey + U[1] * 16);
+    ctx.stroke();
+    ctx.beginPath(); // arrow head
+    ctx.moveTo(ex + U[0] * 24, ey + U[1] * 24);
+    ctx.lineTo(ex + U[0] * 12 + px2 * 7, ey + U[1] * 12 + py2 * 7);
+    ctx.lineTo(ex + U[0] * 12 - px2 * 7, ey + U[1] * 12 - py2 * 7);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  /** Obstacle dispatcher. */
+  function drawObstacles(ctx, obstacles, t) {
+    ctx.save();
+    for (const o of obstacles) {
+      switch (o.type) {
+        case 'rect':
+          if (o.kind === 'ice') drawIceRect(ctx, o);
+          else if (o.kind === 'conveyor') drawConveyor(ctx, o, t);
+          else drawSolidRect(ctx, o);
+          break;
+        case 'seg': drawSeg(ctx, o); break;
+        case 'peg': drawPeg(ctx, o); break;
+        case 'bumper': drawBumper(ctx, o, t); break;
+        case 'spike': drawSpike(ctx, o); break;
+        case 'blade': drawBlade(ctx, o); break;
+        case 'fan': drawFan(ctx, o, t); break;
+        default: break;
+      }
+    }
+    ctx.restore();
+  }
+
+  /* ----------------------------- balls ------------------------------ */
+
+  /** Draws only alive balls: trail, sphere, outline, specular, HP ring, name. */
+  function drawBalls(ctx, balls, t) {
+    ctx.save();
+    for (const b of balls) {
+      if (!b.alive) continue;
+      // --- fading trail (oldest entries smaller + fainter) ---
+      const tr = b.trail || [], tn = tr.length;
+      if (tn > 1) {
+        ctx.fillStyle = b.color;
+        for (let i = 0; i < tn; i++) {
+          const k = (i + 1) / tn; // newest entry -> k = 1
+          ctx.globalAlpha = 0.3 * k * k;
+          ctx.beginPath();
+          ctx.arc(tr[i].x, tr[i].y, Math.max(1, b.r * (0.18 + 0.55 * k)), 0, TAU);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+      // --- sphere: soft glow + radial gradient, lighter at top-left ---
+      ctx.save();
+      ctx.shadowColor = rgba(b.color, 0.75);
+      ctx.shadowBlur = 14;
+      const g = ctx.createRadialGradient(
+        b.x - b.r * 0.35, b.y - b.r * 0.4, b.r * 0.12, b.x, b.y, b.r);
+      g.addColorStop(0, shade(b.color, 0.55));
+      g.addColorStop(0.55, b.color);
+      g.addColorStop(1, shade(b.color, -0.45));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+      // thin darker outline
+      ctx.strokeStyle = 'rgba(8,10,20,0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.stroke();
+      // specular highlight dot
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      ctx.ellipse(b.x - b.r * 0.38, b.y - b.r * 0.45, b.r * 0.2, b.r * 0.13, -0.6, 0, TAU);
+      ctx.fill();
+      // --- HP ring at r+6 (only when damaged); green -> red as hp drops ---
+      if (b.hp < 100) {
+        const frac = Math.max(0, Math.min(1, b.hp / 100)), ringR = b.r + 6;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(255,255,255,0.13)'; // faint full track
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, ringR, 0, TAU);
+        ctx.stroke();
+        ctx.strokeStyle = lerpColor('#ff3b3b', '#3ddc5a', frac);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, ringR, -Math.PI / 2, -Math.PI / 2 + frac * TAU);
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+      }
+      // --- name label above the ball ---
+      ctx.font = `11px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.9)';
+      ctx.shadowBlur = 4;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(String(b.name ?? ''), b.x, b.y - b.r - 12);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  /* ------------------------------ HUD ------------------------------- */
+
+  /** state = { time, aliveCount, balls, stormActive, stormProgress } */
+  function drawHUD(ctx, state) {
+    ctx.save();
+    ctx.textBaseline = 'top';
+    ctx.shadowColor = 'rgba(0,0,0,0.7)';
+    ctx.shadowBlur = 6;
+    // title (top-left)
+    ctx.font = `700 22px ${FONT}`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#eaf0ff';
+    ctx.fillText('볼 배틀로열', 18, 16);
+    // timer mm:ss (top-right)
+    const total = Math.max(0, Math.floor(state.time || 0));
+    const mm = String(Math.floor(total / 60)).padStart(2, '0');
+    const ss = String(total % 60).padStart(2, '0');
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#ffd75e';
+    ctx.fillText(`${mm}:${ss}`, W - 18, 16);
+    ctx.shadowBlur = 0;
+    // remaining balls (top-center): alive = filled dot, dead = dim outline
+    const balls = state.balls || [], n = balls.length;
+    if (n > 0) {
+      const spacing = 18, startX = W / 2 - ((n - 1) * spacing) / 2, dy = 27;
+      for (let i = 0; i < n; i++) {
+        const b = balls[i], dx = startX + i * spacing;
+        ctx.beginPath();
+        ctx.arc(dx, dy, 5.5, 0, TAU);
+        if (b.alive) {
+          ctx.fillStyle = b.color || '#888888';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+    }
+    // storm warning + progress bar
+    if (state.stormActive) {
+      const pulse = 0.6 + 0.4 * Math.sin((state.time || 0) * 7);
+      ctx.textAlign = 'center';
+      ctx.font = `700 18px ${FONT}`;
+      ctx.fillStyle = `rgba(255,70,70,${pulse.toFixed(3)})`;
+      ctx.fillText('⚠ 스톰 접근 중!', W / 2, 48);
+      const bw = 280, bh = 10, bx = W / 2 - bw / 2, by = 76;
+      rr(ctx, bx, by, bw, bh, 5);
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.fill();
+      const p = Math.max(0, Math.min(1, state.stormProgress || 0));
+      if (p > 0.01) {
+        rr(ctx, bx, by, Math.max(bh, bw * p), bh, 5);
+        ctx.fillStyle = 'rgba(255,60,60,0.9)';
+        ctx.fill();
+      }
+      rr(ctx, bx, by, bw, bh, 5);
+      ctx.strokeStyle = 'rgba(255,120,120,0.5)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    // hint (bottom-left)
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.font = `13px ${FONT}`;
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.fillText('R: 재시작', 18, H - 14);
+    ctx.restore();
+  }
+
+  /* -------------------------- victory screen ------------------------ */
+
+  /** Simple n-pointed star fill (used for the medal). */
+  function drawStar(ctx, cx, cy, spikes, outerR, innerR, fill) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = -Math.PI / 2 + (i * Math.PI) / spikes;
+      const px = cx + Math.cos(a) * r, py = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+
+  /** state = { winner, reason }; winner is a ball object or null (draw). */
+  function drawVictory(ctx, state, t) {
+    const winner = state.winner, cx = W / 2, cy = H / 2;
+    ctx.save();
+    // full-screen dim overlay
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    // --- trophy-like glowing medal above the text ---
+    const my = cy - 200;
+    const glowA = 0.3 + 0.15 * Math.sin(t * 3);
+    const glow = ctx.createRadialGradient(cx, my, 8, cx, my, 90);
+    glow.addColorStop(0, `rgba(255,215,94,${glowA.toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(255,215,94,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, my, 90, 0, TAU);
+    ctx.fill();
+    const mg = ctx.createRadialGradient(cx - 14, my - 14, 6, cx, my, 46);
+    mg.addColorStop(0, '#fff6cf');
+    mg.addColorStop(0.55, '#ffd75e');
+    mg.addColorStop(1, '#b97f16');
+    ctx.fillStyle = mg;
+    ctx.beginPath();
+    ctx.arc(cx, my, 42, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, my, 33, 0, TAU);
+    ctx.stroke();
+    drawStar(ctx, cx, my, 5, 20, 9, 'rgba(255,255,255,0.92)');
+    // --- "승리!" headline (glowing) ---
+    ctx.shadowColor = 'rgba(255,215,94,0.9)';
+    ctx.shadowBlur = 26;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 68px ${FONT}`;
+    ctx.fillText('승리!', cx, cy - 70);
+    ctx.shadowBlur = 0;
+    // --- winner name in its color (pulsing scale) or "무승부" ---
+    if (winner) {
+      const scale = 1 + 0.06 * Math.sin(t * 3.2);
+      ctx.font = `800 ${Math.round(46 * scale)}px ${FONT}`;
+      ctx.shadowColor = winner.color || '#ffffff';
+      ctx.shadowBlur = 20;
+      ctx.fillStyle = winner.color || '#ffffff';
+      ctx.fillText(String(winner.name ?? ''), cx, cy + 10);
+    } else {
+      ctx.font = `800 46px ${FONT}`;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('무승부', cx, cy + 10);
+    }
+    ctx.shadowBlur = 0;
+    // --- reason line in gray ---
+    if (state.reason) {
+      ctx.font = `18px ${FONT}`;
+      ctx.fillStyle = '#9aa3b8';
+      ctx.fillText(String(state.reason), cx, cy + 78);
+    }
+    ctx.restore();
+  }
+
+  /* --------------------------- public API --------------------------- */
+
+  window.RENDER = {
+    Particles,
+    drawBackground,
+    drawObstacles,
+    drawBalls,
+    drawHUD,
+    drawVictory,
+  };
+})();
+
+</script>
+
+<script>
+// ============================================================
+// glue.js — 게임 루프 / 상태 머신 / 이벤트 연결 (통합 계층)
+// 볼 배틀로열: 공 8개가 장애물 더미를 떨어지고,
+// 가장 마지막까지 살아남은 공이 승리한다.
+// ============================================================
+(function () {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+  const LEVEL = window.LEVEL;
+  const RENDER = window.RENDER;
+  const W = LEVEL.W, H = LEVEL.H;
+
+  // ---------- 캔버스 크기 맞춤 (레터박스) ----------
+  function resize() {
+    const scale = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.98;
+    canvas.style.width = (W * scale) + 'px';
+    canvas.style.height = (H * scale) + 'px';
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- 초간단 사운드 synth ----------
+  let AC = null;
+  function beep(freq, dur, type, vol) {
+    try {
+      AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+      if (AC.state === 'suspended') AC.resume();
+      const o = AC.createOscillator(), g = AC.createGain();
+      o.type = type || 'square';
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(vol || 0.04, AC.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+      o.connect(g); g.connect(AC.destination);
+      o.start(); o.stop(AC.currentTime + dur);
+    } catch (e) { /* 오디오 실패해도 게임 진행에는 무관 */ }
+  }
+
+  // ---------- 게임 상태 ----------
+  const particles = new RENDER.Particles();
+  let state = null;
+
+  function reset() {
+    const balls = LEVEL.makeBalls();
+    LEVEL.spawnBalls(balls);
+    // Staggered entry: balls drop in one by one (0.7s apart) so the round
+    // unfolds as a sequence instead of an instant pile-up.
+    balls.forEach((b, i) => {
+      b.spawnAt = i * 0.7;
+      b.spawned = i === 0;
+      b.alive = i === 0;
+    });
+    particles.clear();
+    killFeed.length = 0;
+    state = {
+      phase: 'ready',        // ready(카운트다운) | running | over
+      countdown: 3.2,
+      time: 0,
+      balls: balls,
+      obstacles: LEVEL.makeObstacles(),
+      winner: null,
+      overReason: '',
+      shake: 0,
+      sudden: false,
+    };
+  }
+
+  function aliveBalls() { return state.balls.filter(b => b.alive); }
+
+  // ---------- 킬 피드 (죽은 원인 표시) ----------
+  const killFeed = []; // { name, text, at }
+  function drawKillFeed(now) {
+    const t = now / 1000;
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    let slot = 0;
+    for (let i = killFeed.length - 1; i >= 0 && slot < 3; i--) {
+      const k = killFeed[i];
+      const age = t - k.at;
+      if (age > 2.6) continue;
+      ctx.globalAlpha = Math.min(1, 2.6 - age) * 0.9;
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      const w = ctx.measureText(k.text).width + 24;
+      const y = H - 64 - slot * 30;
+      ctx.fillRect(W / 2 - w / 2, y - 18, w, 26);
+      ctx.fillStyle = '#ffd9a0';
+      ctx.fillText(k.text, W / 2, y);
+      slot++;
+    }
+    ctx.restore();
+  }
+
+  // ---------- 이벤트 -> 파티클/사운드 ----------
+  function handleEvents(evs, now) {
+    for (const e of evs) {
+      if (e.type === 'kill') {
+        particles.emit(e.x, e.y, e.color, 26, { speed: 340, life: 0.7, size: 3.5, gravity: 500 });
+        particles.emit(e.x, e.y, e.color, 1, { ring: true, life: 0.55 });
+        state.shake = Math.min(state.shake + 7, 16);
+        beep(150, 0.28, 'sawtooth', 0.05);
+        const b = state.balls[e.ballId];
+        killFeed.push({
+          name: b ? b.name : '?',
+          text: (b ? b.name + ' ' : '') + (LEVEL.KILL_TEXT[e.reason] || '제거됐다'),
+          at: now / 1000,
+        });
+        if (killFeed.length > 8) killFeed.shift();
+      } else if (e.type === 'bumper') {
+        particles.emit(e.x, e.y, '#ff2d78', 10, { speed: 220, life: 0.4, size: 2.5 });
+        beep(560, 0.07, 'square', 0.025);
+      } else if ((e.type === 'bounce' || e.type === 'wall') && e.speed > 520 && Math.random() < 0.45) {
+        particles.emit(e.x, e.y, e.color, 4, { speed: 130, life: 0.3, size: 2 });
+      }
+    }
+  }
+
+  // ---------- 라운드 종료 판정 ----------
+  function finish() {
+    const alive = aliveBalls();
+    state.phase = 'over';
+    if (alive.length === 1) {
+      state.winner = alive[0];
+      state.overReason = '모든 라이벌을 제압했다!';
+    } else if (alive.length === 0) {
+      state.winner = null;
+      state.overReason = '모든 볼이 동시에 파괴됐다...';
+    } else {
+      // 시간 초과: 최고 체력 볼 승리 (동점이면 무승부)
+      let best = alive[0];
+      for (const b of alive) if (b.hp > best.hp) best = b;
+      const same = alive.filter(b => b.hp === best.hp);
+      state.winner = same.length === 1 ? best : null;
+      state.overReason = '시간 초과 — 최고 체력 서바이버';
+    }
+    if (state.winner) {
+      beep(660, 0.15, 'triangle', 0.06);
+      setTimeout(() => beep(880, 0.22, 'triangle', 0.06), 160);
+      setTimeout(() => beep(1320, 0.3, 'triangle', 0.05), 340);
+    }
+  }
+
+  // ---------- 서든 데스 배너 ----------
+  function drawSuddenDeath(now) {
+    const pulse = 0.6 + 0.4 * Math.sin(now / 120);
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.font = 'bold 26px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff3b3b';
+    ctx.shadowColor = '#ff3b3b';
+    ctx.shadowBlur = 18;
+    ctx.fillText('⚠ 서든 데스 — 최후의 결투!', W / 2, 96);
+    ctx.restore();
+  }
+
+  // ---------- 카운트다운 오버레이 ----------
+  function drawCountdown() {
+    const isGo = state.countdown <= 0.5;
+    const txt = isGo ? 'GO!' : String(Math.min(3, Math.ceil(state.countdown)));
+    const frac = isGo ? state.countdown / 0.5 : (state.countdown % 1);
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.font = 'bold ' + Math.round(110 + (1 - frac) * 26) + 'px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = '#4da6ff';
+    ctx.shadowBlur = 34;
+    ctx.fillStyle = isGo ? '#3ddc5a' : '#ffffff';
+    ctx.globalAlpha = 0.35 + frac * 0.65;
+    ctx.fillText(txt, W / 2, H / 2);
+    ctx.restore();
+  }
+
+  // ---------- 메인 루프 (고정 타임스텝 물리) ----------
+  const FIXED = 1 / 120;
+  let last = performance.now();
+  let acc = 0;
+  const events = [];
+
+  // now: 타임스탬프(ms), noDraw: 렌더 생략(테스트/헤드리스 구동용)
+  function stepGame(now, noDraw) {
+    let dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.05) dt = 0.05; // 탭 전환 등 대응
+
+    if (state.phase === 'ready') {
+      state.countdown -= dt;
+      if (state.countdown <= 0) {
+        state.phase = 'running';
+        beep(880, 0.15, 'triangle', 0.05);
+      }
+    } else if (state.phase === 'running') {
+      state.time += dt;
+      // Release pending balls into the arena.
+      for (const b of state.balls) {
+        if (!b.spawned && state.time >= b.spawnAt) {
+          b.spawned = true;
+          b.alive = true;
+          b.trail.length = 0;
+        }
+      }
+      const allIn = state.balls.every(b => b.spawned);
+      acc += dt;
+      events.length = 0;
+      let guard = 0;
+      while (acc >= FIXED && guard++ < 10) {
+        window.PHYS.step(state.balls, state.obstacles, FIXED, events, { W: W, H: H, gravity: 1400 });
+        acc -= FIXED;
+      }
+      if (acc > FIXED) acc = 0;
+
+      // 트레일 갱신 (프레임당 1회)
+      for (const b of state.balls) {
+        if (b.alive) {
+          b.trail.push({ x: b.x, y: b.y });
+          if (b.trail.length > 14) b.trail.shift();
+        }
+      }
+
+      // 엔드게임 스톰
+      const stormEvents = LEVEL.applyStorm(state.balls, dt, state.time);
+      if (stormEvents && stormEvents.length) handleEvents(stormEvents, now);
+
+      // 서든 데스: 공이 딱 2개 남으면 빠른 체력 소모로 결투를 마무리한다
+      // (높은 HP일수록 더 빨리 깎여, 체력이 낮은 쪽이 최후 생존자가 된다).
+      state.sudden = allIn && aliveBalls().length === 2;
+      if (state.sudden) {
+        const evs = [];
+        for (const b of state.balls) {
+          if (!b.alive) continue;
+          b.hp -= 10 * (1 + b.hp / 50) * dt;
+          if (b.hp <= 0) {
+            b.alive = false;
+            b.hp = 0;
+            evs.push({ type: 'kill', x: b.x, y: b.y, ballId: b.id, color: b.color, reason: 'damage' });
+          }
+        }
+        if (evs.length) handleEvents(evs, now);
+      }
+
+      handleEvents(events, now);
+
+      // 종료 조건 (모든 공이 투입된 뒤에 판정)
+      if (allIn && aliveBalls().length <= 1) finish();
+      else if (state.time >= LEVEL.TIME_LIMIT) finish();
+    } else {
+      // over: 승자 색 콘페티
+      if (state.winner && Math.random() < 0.35) {
+        particles.emit(Math.random() * W, -10, state.winner.color, 3,
+          { speed: 70, life: 2.6, size: 3.2, gravity: 240 });
+      }
+    }
+
+    particles.update(dt);
+    state.shake = Math.max(0, state.shake - dt * 34);
+
+    if (noDraw) return;
+
+    // ---------- 렌더 ----------
+    ctx.save();
+    if (state.shake > 0.2) {
+      ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+    }
+    const t = now / 1000;
+    RENDER.drawBackground(ctx, t);
+    RENDER.drawObstacles(ctx, state.obstacles, t);
+    RENDER.drawBalls(ctx, state.balls, t);
+    particles.draw(ctx);
+    RENDER.drawHUD(ctx, {
+      time: state.time,
+      aliveCount: aliveBalls().length,
+      balls: state.balls,
+      stormActive: state.time >= LEVEL.STORM_START && state.phase === 'running',
+      stormProgress: Math.min(1, Math.max(0, (state.time - LEVEL.STORM_START) / (LEVEL.STORM_FULL - LEVEL.STORM_START))),
+    });
+    drawKillFeed(now);
+    if (state.sudden && state.phase === 'running') drawSuddenDeath(now);
+    if (state.phase === 'ready') drawCountdown();
+    if (state.phase === 'over') RENDER.drawVictory(ctx, { winner: state.winner, reason: state.overReason }, t);
+    ctx.restore();
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    rafSeenAt = now;
+    stepGame(now, false);
+  }
+
+  // ---------- rAF 워치독 ----------
+  // 일부 환경(합성되지 않는 창/헤드리스)에서는 rAF가 아예 발화하지 않는다.
+  // 문서가 visible 인데 rAF가 0.6초 이상 없으면 setTimeout 루프가 대신 구동한다.
+  let rafSeenAt = performance.now();
+  let fallbackTimer = null;
+  setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (performance.now() - rafSeenAt <= 600 || fallbackTimer) return;
+    fallbackTimer = setTimeout(function loop() {
+      if (performance.now() - rafSeenAt <= 600) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+        return; // rAF 복구됨
+      }
+      fallbackTimer = setTimeout(loop, 16);
+      stepGame(performance.now(), false);
+    }, 16);
+  }, 400);
+
+  // ---------- 입력 ----------
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r' || e.key === 'R') reset();
+  });
+  canvas.addEventListener('pointerdown', () => {
+    if (state.phase === 'over') reset();
+    else if (state.phase === 'ready') state.countdown = Math.min(state.countdown, 0.05);
+  });
+
+  // 디버그/테스트 훅
+  window.__GAME = {
+    get state() { return state; },
+    reset: reset,
+    tick: function (now, noDraw) { stepGame(now, noDraw); },
+  };
+
+  reset();
+  requestAnimationFrame(frame);
+})();
+
+</script>
+</body>
+</html>
